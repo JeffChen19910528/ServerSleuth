@@ -125,4 +125,35 @@ public class SecretRedactorTests
         Assert.True(_redactor.ContainsSecret(input));
         Assert.DoesNotContain(secretValue, _redactor.Redact(input));
     }
+
+    [Fact]
+    public void Redact_ManyPrivateKeyBeginMarkersWithoutEnd_CompletesQuickly_ReDoSRegression()
+    {
+        // Unbounded lazy "[\s\S]+?" made this input quadratic (80k chars ~ 1 s, 1 MB ~ minutes).
+        var hostile = string.Concat(Enumerable.Repeat("-----BEGIN PRIVATE KEY-----\n", 6000));
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        _redactor.Redact(hostile);
+        stopwatch.Stop();
+
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Redact took {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public void Redact_RegexTimeout_FailsClosed_NeverReturnsOriginalText()
+    {
+        var slowRule = new SecretRedactionRule
+        {
+            Name = "Slow",
+            Severity = SecretSeverity.High,
+            RedactValueGroupOnly = false,
+            Pattern = new System.Text.RegularExpressions.Regex(
+                @"^(a+)+$", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(50))
+        };
+        var redactor = new SecretRedactor([slowRule]);
+        var input = new string('a', 40) + "!";
+
+        Assert.Equal("[REDACTED]", redactor.Redact(input));
+        Assert.True(redactor.ContainsSecret(input));
+    }
 }

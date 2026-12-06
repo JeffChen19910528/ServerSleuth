@@ -159,4 +159,25 @@ public class ApplicationBoundaryEngineTests
         Assert.Contains(workerBoundary.Evidence, e => e.Detail != null && e.Detail.Contains("Scheduled Task ExecAction"));
         Assert.Contains(workerBoundary.Evidence, e => e.Detail != null && e.Detail.Contains("Shared execution target"));
     }
+
+    [Fact]
+    public void Analyze_ManyApplicationsUnderOneParent_RecordsOneGroupedCandidate_NotOnePerPair()
+    {
+        // Pairwise emission was O(B^2): 8,000 apps under one parent produced ~32M records (~16-27 s).
+        const int count = 2000;
+        var entities = new List<DiscoveryEntity>();
+        for (var i = 0; i < count; i++)
+        {
+            entities.Add(EntityFactory.Application($"App{i}", "/", $@"D:\Sites\App{i}"));
+        }
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var result = new ApplicationBoundaryEngine().Analyze(entities, new DependencyGraph());
+        stopwatch.Stop();
+
+        Assert.Equal(count, result.Boundaries.Count);
+        var group = Assert.Single(result.Diagnostics.AmbiguousCandidates);
+        Assert.Equal(count, group.InvolvedBoundaryIds.Count);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(5), $"Analyze took {stopwatch.Elapsed}");
+    }
 }

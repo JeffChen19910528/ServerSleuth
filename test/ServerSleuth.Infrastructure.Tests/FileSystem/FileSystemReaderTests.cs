@@ -151,4 +151,19 @@ public class FileSystemReaderTests : IDisposable
         Assert.True(result.Success);
         Assert.Equal(2, result.Value!.Count);
     }
+
+    [Fact]
+    public async Task ReadTextAsync_FileOverSizeLimit_IsRefusedWithoutLoadingIt()
+    {
+        var path = Path.Combine(_tempDir, "huge.txt");
+        using (var stream = new FileStream(path, FileMode.Create))
+        {
+            stream.SetLength(17L * 1024 * 1024); // sparse; just over the 16 MB text limit
+        }
+
+        var result = await _reader.ReadTextAsync(path, CancellationToken.None);
+
+        Assert.False(result.Success);
+        Assert.Contains("limit", result.ErrorMessage ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+    }
 }

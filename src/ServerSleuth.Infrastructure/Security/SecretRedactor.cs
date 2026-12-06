@@ -12,6 +12,10 @@ public sealed class SecretRedactor : ISecretRedactor
 {
     private const string RedactionMarker = "[REDACTED]";
 
+    // Hard ceiling on one regex evaluation. Scanned files are attacker-influenced input, so every
+    // rule runs with a match timeout (ReDoS defence) and a timeout fails CLOSED — see Redact.
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+
     // A key/value pair's value: a quoted string, or a run of characters with no whitespace/;/,.
     private const string ValueGroup = /* lang=regex */ "(?<value>\"[^\"]*\"|'[^']*'|[^\\s;,]+)";
 
@@ -35,21 +39,21 @@ public sealed class SecretRedactor : ISecretRedactor
             Severity = SecretSeverity.Critical,
             RedactValueGroupOnly = false,
             Pattern = new Regex(
-                @"-----BEGIN\s+((RSA|EC|DSA|OPENSSH)\s+)?PRIVATE KEY-----[\s\S]+?-----END\s+((RSA|EC|DSA|OPENSSH)\s+)?PRIVATE KEY-----",
-                RegexOptions.Compiled)
+                @"-----BEGIN\s+((RSA|EC|DSA|OPENSSH)\s+)?PRIVATE KEY-----[\s\S]{1,16384}?-----END\s+((RSA|EC|DSA|OPENSSH)\s+)?PRIVATE KEY-----",
+                RegexOptions.Compiled, MatchTimeout)
         },
         new SecretRedactionRule
         {
             Name = "JsonWebToken",
             Severity = SecretSeverity.High,
             RedactValueGroupOnly = false,
-            Pattern = new Regex(@"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", RegexOptions.Compiled)
+            Pattern = new Regex(@"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", RegexOptions.Compiled, MatchTimeout)
         },
         new SecretRedactionRule
         {
             Name = "BearerToken",
             Severity = SecretSeverity.High,
-            Pattern = new Regex(@"\bBearer\s+(?<value>[A-Za-z0-9\-_.=]+)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase)
+            Pattern = new Regex(@"\bBearer\s+(?<value>[A-Za-z0-9\-_.=]+)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase, MatchTimeout)
         }
     ];
 
@@ -68,15 +72,33 @@ public sealed class SecretRedactor : ISecretRedactor
     {
         var result = input;
 
-        foreach (var rule in _rules)
+        try
         {
-            result = rule.Pattern.Replace(result, match => BuildReplacement(match, rule));
+            foreach (var rule in _rules)
+            {
+                result = rule.Pattern.Replace(result, match => BuildReplacement(match, rule));
+            }
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Fail closed: if redaction cannot finish, never emit the unredacted text.
+            return RedactionMarker;
         }
 
         return result;
     }
 
-    public bool ContainsSecret(string input) => _rules.Any(rule => rule.Pattern.IsMatch(input));
+    public bool ContainsSecret(string input)
+    {
+        try
+        {
+            return _rules.Any(rule => rule.Pattern.IsMatch(input));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            return true; // fail closed
+        }
+    }
 
     private static string BuildReplacement(Match match, SecretRedactionRule rule)
     {
@@ -106,6 +128,6 @@ public sealed class SecretRedactor : ISecretRedactor
         // matches. The trailing `\b` is untouched, so prefix false positives like
         // `TokenType=...`/`SecretQuestion=...` remain correctly rejected. Found via a Phase 6E
         // test failure on a synthetic `.env` fixture, not assumed — see skill.md (Phase 6E) §9.
-        Pattern = new Regex($@"(?<![A-Za-z])(?:{keyPattern})\b[""']?\s*[:=]\s*{ValueGroup}", RegexOptions.Compiled | RegexOptions.IgnoreCase)
+        Pattern = new Regex($@"(?<![A-Za-z])(?:{keyPattern})\b[""']?\s*[:=]\s*{ValueGroup}", RegexOptions.Compiled | RegexOptions.IgnoreCase, MatchTimeout)
     };
 }

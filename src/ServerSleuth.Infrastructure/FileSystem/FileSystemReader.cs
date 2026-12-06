@@ -6,8 +6,31 @@ public sealed class FileSystemReader : IFileSystemReader
 {
     public bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
 
+    // Scanned files are untrusted: refuse to slurp unbounded content into memory (DoS defence).
+    // /proc pseudo-files report Length 0, so they are unaffected.
+    private const long MaxTextFileBytes = 16L * 1024 * 1024;
+    private const long MaxBinaryFileBytes = 256L * 1024 * 1024;
+
+    private static bool IsOverLimit(string path, long limit)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists && info.Length > limit;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return false; // let the real read surface the classified error
+        }
+    }
+
     public async Task<FileSystemResult<string>> ReadTextAsync(string path, CancellationToken cancellationToken)
     {
+        if (IsOverLimit(path, MaxTextFileBytes))
+        {
+            return FileSystemResult<string>.Failure(OperationStatus.IoError, $"File exceeds the {MaxTextFileBytes / (1024 * 1024)} MB text read limit: {path}");
+        }
+
         try
         {
             var text = await File.ReadAllTextAsync(path, cancellationToken);
@@ -21,6 +44,11 @@ public sealed class FileSystemReader : IFileSystemReader
 
     public async Task<FileSystemResult<byte[]>> ReadBytesAsync(string path, CancellationToken cancellationToken)
     {
+        if (IsOverLimit(path, MaxBinaryFileBytes))
+        {
+            return FileSystemResult<byte[]>.Failure(OperationStatus.IoError, $"File exceeds the {MaxBinaryFileBytes / (1024 * 1024)} MB read limit: {path}");
+        }
+
         try
         {
             var bytes = await File.ReadAllBytesAsync(path, cancellationToken);

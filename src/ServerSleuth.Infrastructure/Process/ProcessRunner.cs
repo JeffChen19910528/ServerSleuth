@@ -57,8 +57,8 @@ public sealed class ProcessRunner(ILogger<ProcessRunner> logger) : IProcessRunne
             return ProcessResult.StartFailedResult(stopwatch.Elapsed);
         }
 
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        var stdOutTask = ReadCappedAsync(process.StandardOutput, cancellationToken);
+        var stdErrTask = ReadCappedAsync(process.StandardError, cancellationToken);
         var exitTask = process.WaitForExitAsync(CancellationToken.None);
 
         using var timeoutCts = new CancellationTokenSource(request.Timeout);
@@ -84,6 +84,27 @@ public sealed class ProcessRunner(ILogger<ProcessRunner> logger) : IProcessRunne
         var stdErr = await SafeReadAsync(stdErrTask);
 
         return ProcessResult.Ok(process.ExitCode, stdOut, stdErr, stopwatch.Elapsed);
+    }
+
+    // Child output is untrusted/unbounded: keep at most this many chars, but keep draining the
+    // pipe so the child never blocks on a full buffer.
+    private const int MaxCapturedChars = 16 * 1024 * 1024;
+
+    private static async Task<string> ReadCappedAsync(TextReader reader, CancellationToken cancellationToken)
+    {
+        var sb = new System.Text.StringBuilder();
+        var buffer = new char[8192];
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory(), cancellationToken)) > 0)
+        {
+            var room = MaxCapturedChars - sb.Length;
+            if (room > 0)
+            {
+                sb.Append(buffer, 0, Math.Min(read, room));
+            }
+        }
+
+        return sb.ToString();
     }
 
     private static async Task<string> SafeReadAsync(Task<string> readTask)

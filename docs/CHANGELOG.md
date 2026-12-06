@@ -1,5 +1,19 @@
 # CHANGELOG.md
 
+## Unreleased (Security hardening & performance pass)
+
+### Security
+- `SecretRedactor`: every rule now runs with a 2 s match timeout and a timeout **fails closed** (returns `[REDACTED]` / `ContainsSecret = true`). The `PrivateKeyBlock` rule's unbounded lazy `[\s\S]+?` was quadratic on input with many `-----BEGIN PRIVATE KEY-----` and no `END` (ReDoS from a scanned file); body is now bounded to 16 KiB (80k chars: ~930 ms -> ~85 ms).
+- `FileSystemReader`: `ReadTextAsync` refuses files over 16 MB and `ReadBytesAsync` over 256 MB instead of loading unbounded untrusted content into memory.
+- `ProcessRunner`: captured stdout/stderr is capped at 16M chars each (pipe is still drained so the child never blocks).
+
+### Performance
+- `ApplicationBoundaryEngine`: common-parent diagnostics were emitted per boundary *pair* (O(B^2); 8,000 apps under one parent = ~32M records, 16-27 s). Now one grouped diagnostic per parent directory (`InvolvedBoundaryIds` lists every boundary) -> ~97 ms. Also indexed owned-configuration lookup, set-based membership, and O(1) merge bookkeeping.
+
+### Tests
+- Regression tests: redactor ReDoS + fail-closed timeout, file-size limit, 2,000-app boundary scale.
+
+
 ## Unreleased
 
 ### Added

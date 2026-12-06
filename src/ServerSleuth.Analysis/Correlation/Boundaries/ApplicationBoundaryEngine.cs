@@ -34,7 +34,23 @@ public sealed class ApplicationBoundaryEngine
         var diagnostics = new BoundaryDiagnostics();
 
         var anchors = BuildAnchors(context, diagnostics);
-        var candidates = anchors.Select(anchor => BuildCandidate(anchor, context, graph)).ToList();
+        // Index owned configurations once (anchor id -> configurations, in discovery order) so
+        // BuildCandidate is O(out-degree) per anchor instead of O(all configurations).
+        var configurationsByOwner = new Dictionary<string, List<Configuration>>(StringComparer.Ordinal);
+        foreach (var configuration in context.Configurations)
+        {
+            if (configuration.Metadata.TryGetValue("OwnerEntityId", out var ownerId))
+            {
+                if (!configurationsByOwner.TryGetValue(ownerId, out var owned))
+                {
+                    configurationsByOwner[ownerId] = owned = [];
+                }
+
+                owned.Add(configuration);
+            }
+        }
+
+        var candidates = anchors.Select(anchor => BuildCandidate(anchor, configurationsByOwner, graph)).ToList();
 
         var merged = MergeSharedExecutableWorkloads(candidates, graph, diagnostics);
 
@@ -129,16 +145,20 @@ public sealed class ApplicationBoundaryEngine
         return anchors;
     }
 
-    private static BoundaryCandidate BuildCandidate(WorkloadAnchor anchor, CorrelationContext context, DependencyGraph graph)
+    private static BoundaryCandidate BuildCandidate(
+        WorkloadAnchor anchor,
+        Dictionary<string, List<Configuration>> configurationsByOwner,
+        DependencyGraph graph)
     {
         var members = new List<string> { anchor.AnchorEntityId };
+        var memberSet = new HashSet<string>(StringComparer.Ordinal) { anchor.AnchorEntityId };
         var evidence = new List<EvidenceRecord> { anchor.SelfEvidence };
 
         foreach (var edge in graph.EdgesFrom(anchor.AnchorEntityId))
         {
             if (edge.Type is DependencyEdgeType.Contains or DependencyEdgeType.Configures or DependencyEdgeType.Runs)
             {
-                if (!members.Contains(edge.TargetEntityId))
+                if (memberSet.Add(edge.TargetEntityId))
                 {
                     members.Add(edge.TargetEntityId);
                 }
@@ -151,11 +171,9 @@ public sealed class ApplicationBoundaryEngine
         // ScanRootCollector — preserved here directly, not re-derived. This covers Service/Task
         // owned configuration files, which Phase 5A's Application-only rule never produced an
         // edge for.
-        foreach (var configuration in context.Configurations)
+        foreach (var configuration in configurationsByOwner.GetValueOrDefault(anchor.AnchorEntityId) ?? [])
         {
-            if (configuration.Metadata.TryGetValue("OwnerEntityId", out var ownerId) &&
-                ownerId == anchor.AnchorEntityId &&
-                !members.Contains(configuration.Id))
+            if (memberSet.Add(configuration.Id))
             {
                 members.Add(configuration.Id);
                 evidence.Add(new EvidenceRecord
@@ -217,7 +235,10 @@ public sealed class ApplicationBoundaryEngine
             list.Add(candidate);
         }
 
-        var result = new List<BoundaryCandidate>(candidates);
+        // Merged candidates are removed by reference-set and appended in merge order, which
+        // yields exactly what repeated List.Remove + Add did, without the O(n) scan per merge.
+        var removed = new HashSet<BoundaryCandidate>(ReferenceEqualityComparer.Instance);
+        var appended = new List<BoundaryCandidate>();
         var consumed = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var dllId in runsTargets.Keys.OrderBy(k => k, StringComparer.Ordinal))
@@ -249,14 +270,24 @@ public sealed class ApplicationBoundaryEngine
                 continue;
             }
 
-            result.Remove(a);
-            result.Remove(b);
-            result.Add(MergeTwo(a, b, dllId));
+            removed.Add(a);
+            removed.Add(b);
+            appended.Add(MergeTwo(a, b, dllId));
             consumed.Add(a.AnchorEntityIds[0]);
             consumed.Add(b.AnchorEntityIds[0]);
             diagnostics.RecordMerge();
         }
 
+        var result = new List<BoundaryCandidate>(candidates.Count);
+        foreach (var candidate in candidates)
+        {
+            if (!removed.Contains(candidate))
+            {
+                result.Add(candidate);
+            }
+        }
+
+        result.AddRange(appended);
         return result;
     }
 
@@ -303,19 +334,33 @@ public sealed class ApplicationBoundaryEngine
             .Where(x => x.Parent is not null)
             .ToList();
 
-        for (var i = 0; i < rooted.Count; i++)
+        // One diagnostic per shared parent directory listing every boundary under it, instead of
+        // one per boundary PAIR. Pairwise emission is O(B^2) records (8,000 apps under one
+        // C:\inetpub => 32M records, ~16-27 s); a group record carries the same information in O(B).
+        var groups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var groupOrder = new List<string>();
+        foreach (var (boundary, parent) in rooted)
         {
-            for (var j = i + 1; j < rooted.Count; j++)
+            if (!groups.TryGetValue(parent!, out var members))
             {
-                if (!string.Equals(rooted[i].Parent, rooted[j].Parent, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                diagnostics.RecordAmbiguousCandidate(
-                    [rooted[i].Boundary.Id, rooted[j].Boundary.Id],
-                    $"Both roots share common parent directory '{rooted[i].Parent}' — common-parent is weak evidence only, not merged (skill.md §9)");
+                groups[parent!] = members = [];
+                groupOrder.Add(parent!);
             }
+
+            members.Add(boundary.Id);
+        }
+
+        foreach (var parent in groupOrder)
+        {
+            var members = groups[parent];
+            if (members.Count < 2)
+            {
+                continue;
+            }
+
+            diagnostics.RecordAmbiguousCandidate(
+                members,
+                $"{members.Count} roots share common parent directory '{parent}' — common-parent is weak evidence only, not merged (skill.md §9)");
         }
     }
 
